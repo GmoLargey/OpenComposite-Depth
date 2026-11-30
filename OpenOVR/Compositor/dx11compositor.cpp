@@ -672,45 +672,6 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 	cap->Draw(src, depthDSVs[index], depthChainWidth, depthChainHeight, rect, flip);
 	lastDepthImage = (int)index;
 
-	// Depth probe: every 600 left-eye frames, copy what we send so it can be logged with the planes (below), to
-	// check the planes against things at a known distance, like a steering wheel
-	static ID3D11Texture2D* probeTex = nullptr;
-	static int probeCounter = 0;
-	bool probeNow = false;
-	if (eye == 0 && ++probeCounter % 600 == 300) {
-		D3D11_TEXTURE2D_DESC pd;
-		depthImages[index].texture->GetDesc(&pd);
-		if (pd.Format == DXGI_FORMAT_D32_FLOAT || pd.Format == DXGI_FORMAT_R32_TYPELESS || pd.Format == DXGI_FORMAT_R32_FLOAT) {
-			D3D11_TEXTURE2D_DESC have{};
-			if (probeTex)
-				probeTex->GetDesc(&have);
-			if (!probeTex || have.Width != pd.Width || have.Height != pd.Height) {
-				if (probeTex)
-					probeTex->Release();
-				probeTex = nullptr;
-				D3D11_TEXTURE2D_DESC sd{};
-				sd.Width = pd.Width;
-				sd.Height = pd.Height;
-				sd.MipLevels = 1;
-				sd.ArraySize = 1;
-				sd.Format = DXGI_FORMAT_R32_TYPELESS;
-				sd.SampleDesc.Count = 1;
-				sd.Usage = D3D11_USAGE_STAGING;
-				sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-				if (FAILED(device->CreateTexture2D(&sd, nullptr, &probeTex)))
-					probeTex = nullptr;
-			}
-			if (probeTex) {
-				DX11DepthCapture::internalCalls++;
-				context->CopySubresourceRegion(probeTex, 0, 0, 0, 0, depthImages[index].texture, 0, nullptr);
-				DX11DepthCapture::internalCalls--;
-				probeNow = true;
-			}
-		} else {
-			OOVR_LOG_ONCEF("Depth probe: depth swapchain format %d can't be read back", (int)pd.Format);
-		}
-	}
-
 	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
 	xrReleaseSwapchainImage(depthChain, &releaseInfo);
 
@@ -771,53 +732,6 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 
 	lastDepthInfo = out;
 	OOVR_LOG_ONCEF("Depth: submitting depth, nearZ %f farZ %f (reversed %d)", out.nearZ, out.farZ, (int)reversed);
-
-	if (probeNow) {
-		D3D11_MAPPED_SUBRESOURCE m;
-		if (SUCCEEDED(context->Map(probeTex, 0, D3D11_MAP_READ, 0, &m))) {
-			D3D11_TEXTURE2D_DESC pd;
-			probeTex->GetDesc(&pd);
-			auto raw = [&](float u, float v) {
-				UINT x = std::min(pd.Width - 1, (UINT)(u * pd.Width)), y = std::min(pd.Height - 1, (UINT)(v * pd.Height));
-				return ((const float*)((const char*)m.pData + (size_t)y * m.RowPitch))[x];
-			};
-			// The same decode depth consumers use: 1/z is linear across minDepth..maxDepth
-			float range = out.maxDepth - out.minDepth;
-			auto metres = [&](float d) {
-				float t = range != 0 ? (d - out.minDepth) / range : 0;
-				float inv = (1 - t) / out.nearZ + (std::isinf(out.farZ) ? 0 : t / out.farZ);
-				return inv > 0 ? 1 / inv : INFINITY;
-			};
-			static const float pts[][2] = { { 0.5f, 0.5f }, { 0.5f, 0.6f }, { 0.5f, 0.7f }, { 0.5f, 0.8f }, { 0.5f, 0.9f }, { 0.3f, 0.6f }, { 0.7f, 0.6f } };
-			std::string s;
-			char b[96];
-			for (auto& p : pts) {
-				float d = raw(p[0], p[1]);
-				snprintf(b, sizeof b, " (%.1f,%.1f) %.6f = %.3f m;", p[0], p[1], d, metres(d));
-				s += b;
-			}
-			// The nearest surfaces: the smallest raw values over a grid (largest for reversed-Z), ignoring the clear value
-			bool rev = out.nearZ > out.farZ;
-			std::vector<float> vals;
-			for (UINT y = 0; y < pd.Height; y += 16)
-				for (UINT x = 0; x < pd.Width; x += 16) {
-					float d = ((const float*)((const char*)m.pData + (size_t)y * m.RowPitch))[x];
-					if (d > 0.0f && d < 1.0f)
-						vals.push_back(d);
-				}
-			std::sort(vals.begin(), vals.end());
-			if (rev)
-				std::reverse(vals.begin(), vals.end());
-			if (!vals.empty()) {
-				float p1 = vals[vals.size() / 100], p10 = vals[vals.size() / 10], p50 = vals[vals.size() / 2];
-				snprintf(b, sizeof b, " nearest 1%% %.6f = %.3f m, 10%% %.6f = %.3f m, median %.6f = %.3f m", p1, metres(p1), p10, metres(p10), p50,
-				    metres(p50));
-				s += b;
-			}
-			OOVR_LOGF("Depth probe (nearZ %g farZ %g, depth %g-%g):%s", out.nearZ, out.farZ, out.minDepth, out.maxDepth, s.c_str());
-			context->Unmap(probeTex, 0);
-		}
-	}
 	return true;
 }
 
