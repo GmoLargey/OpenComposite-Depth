@@ -7,3 +7,6 @@
 [submodule "libs/libunwind"]
 	path = libs/libunwind
 	url = https://github.com/libunwind/libunwind.git
+[submodule "libs/minhook"]
+	path = libs/minhook
+	url = https://github.com/TsudaKageyu/minhook.git

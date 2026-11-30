@@ -9,6 +9,8 @@
 #include "../OpenOVR/Reimpl/BaseSystem.h"
 #include "../OpenOVR/convert.h"
 #include "generated/static_bases.gen.h"
+#include "../OpenOVR/Compositor/depth_common.h"
+#include <chrono>
 #include <thread>
 #include <mutex>
 
@@ -24,6 +26,12 @@ vr::HmdMatrix44_t XrHMD::GetProjectionMatrix(vr::EVREye eEye, float fNearZ, floa
 {
 	if (eEye < 0 || (int)eEye >= 2)
 		eEye = vr::Eye_Left;
+
+	// Remember the planes for depth submission (XrCompositionLayerDepthInfoKHR::nearZ/farZ)
+	if (oc_depth::gameNear[eEye] != fNearZ || oc_depth::gameFar[eEye] != fFarZ)
+		OOVR_LOGF("Game projection planes for eye %d: near %f far %f", (int)eEye, fNearZ, fFarZ);
+	oc_depth::gameNear[eEye] = fNearZ;
+	oc_depth::gameFar[eEye] = fFarZ;
 
 	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);
 	const std::array<XrView, XruEyeCount>& views = cachedViews.views;
@@ -78,6 +86,8 @@ void XrHMD::GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, flo
 	// This is how SteamVR seems to handle invalid eyes
 	if (eEye < 0 || (int)eEye >= 2)
 		eEye = vr::Eye_Left;
+
+	OOVR_LOG_ONCE("Game uses GetProjectionRaw - near/far planes for depth must come from depthNear/depthFar in opencomposite.ini unless it also calls GetProjectionMatrix");
 
 	// TODO deduplicate with GetProjectionMatrix
 	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(xr_gbl->seatedSpace);

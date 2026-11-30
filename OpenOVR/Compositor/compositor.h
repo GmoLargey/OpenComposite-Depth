@@ -27,6 +27,14 @@ public:
 	void Invoke(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XrSwapchainSubImage& subImage, std::optional<XruEye> eye = std::nullopt, vr::EVRSubmitFlags submitFlags = vr::Submit_Default);
 	bool CalculateViewport(const vr::VRTextureBounds_t* bounds, int32_t width, int32_t height, bool supportsInvert, XrRect2Di& viewport);
 
+	/**
+	 * Fill in depth for a projection view that Invoke has just filled in. The depth comes from the game's
+	 * submitted texture if it used Submit_TextureWithDepth, or else (if supported and enabled) from capturing
+	 * its depth buffer. Must be called right after Invoke for the same eye. Returns false if there is no depth.
+	 */
+	virtual bool InvokeDepth(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XruEye eye,
+	    vr::EVRSubmitFlags submitFlags, const XrSwapchainSubImage& colourSubImage, XrCompositionLayerDepthInfoKHR& out) { return false; }
+
 	virtual void InvokeCubemap(const vr::Texture_t* textures) = 0;
 	virtual bool SupportsCubemap() { return false; }
 

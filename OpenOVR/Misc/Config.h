@@ -19,6 +19,15 @@ public:
 	float HiddenMeshVerticalScale() const { return hiddenMeshVerticalScale; }
 	inline bool LogAllOpenVRCalls() const { return logAllOpenVRCalls; }
 
+	// Depth submission (XR_KHR_composition_layer_depth)
+	inline bool DepthSubmit() const { return depthSubmit; }
+	inline bool DepthCapture() const { return depthCapture; }
+	inline int DepthMinDraws() const { return (int)depthMinDraws; }
+	inline float DepthNear() const { return depthNear; }
+	inline float DepthFar() const { return depthFar; }
+	inline int DepthReversed() const { return (int)depthReversed; }
+	inline bool DepthLog() const { return depthLog; }
+
 private:
 	static int ini_handler(
 	    void* user, const char* section,
@@ -38,6 +47,14 @@ private:
 	bool initUsingVulkan = false;
 	float hiddenMeshVerticalScale = 1.0f;
 	bool logAllOpenVRCalls = false;
+
+	bool depthSubmit = true; // send depth to the runtime when we have it
+	bool depthCapture = true; // capture the game's depth buffer (D3D11) when it doesn't submit one itself
+	float depthMinDraws = 20; // a depth pass needs at least this many draws to be a candidate
+	float depthNear = 0; // override near plane (metres), 0 = use the game's GetProjectionMatrix value
+	float depthFar = 0; // override far plane (metres), 0 = use the game's GetProjectionMatrix value
+	float depthReversed = -1; // -1 auto (from depth clear value), 0 standard, 1 reversed-Z
+	bool depthLog = false; // log the D3D11 depth pass sequence every 600 frames
 };
 
 extern Config oovr_global_configuration;

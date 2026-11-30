@@ -292,6 +292,7 @@ add_library(OCCore STATIC
 
 	OpenOVR/Compositor/compositor.cpp
 	OpenOVR/Compositor/dx11compositor.cpp
+	OpenOVR/Compositor/dx11depthcapture.cpp
 	OpenOVR/Compositor/dx10compositor.cpp
 	OpenOVR/Compositor/dx12compositor.cpp
 	OpenOVR/Compositor/glcompositor.cpp
@@ -421,6 +422,19 @@ target_include_directories(OCCore PRIVATE BundledLibs OpenVRHeaders)
 target_compile_definitions(OCCore PRIVATE ${GRAPHICS_API_SUPPORT_FLAGS})
 
 target_link_libraries(OCCore PRIVATE OpenVR Vulkan ${XrLib} ${glmLib})
+
+# MinHook, for hooking D3D11 functions to capture the game's depth buffer
+if (WIN32)
+	add_library(minhook STATIC
+		libs/minhook/src/buffer.c
+		libs/minhook/src/hook.c
+		libs/minhook/src/trampoline.c
+		libs/minhook/src/hde/hde32.c
+		libs/minhook/src/hde/hde64.c
+	)
+	target_include_directories(minhook PUBLIC libs/minhook/include)
+	target_link_libraries(OCCore PRIVATE minhook)
+endif ()
 
 if (NOT WIN32 AND NOT ANDROID)
 	find_package(OpenGL REQUIRED) # for glGetError()
