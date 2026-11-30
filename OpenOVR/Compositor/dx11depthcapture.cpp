@@ -771,6 +771,18 @@ bool DX11DepthCapture::OnSubmit(int eye, ID3D11Texture2D* colour, ID3D11Texture2
 			pick = bestOf(newer);
 			why = "second eye, rendered after the first was submitted";
 			if (pick < 0 && firstEyePick >= 0) {
+				// Games that draw both eyes before submitting reuse the first eye's depth buffer for the second, so take
+				// that buffer's next pass. Picking by draw count alone can land on a buffer that is never cleared,
+				// whose count only grows (Automobilista 2)
+				for (int i : cands) {
+					if (pool[i].createdSeq > pool[firstEyePick].createdSeq && pool[i].source == pool[firstEyePick].source) {
+						pick = i;
+						why = "second eye, the first eye's buffer drawn again";
+						break;
+					}
+				}
+			}
+			if (pick < 0 && firstEyePick >= 0) {
 				std::vector<int> later;
 				for (int i : cands)
 					if (pool[i].createdSeq > pool[firstEyePick].createdSeq)
