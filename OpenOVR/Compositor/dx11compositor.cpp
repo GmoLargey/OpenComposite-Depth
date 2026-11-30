@@ -507,6 +507,34 @@ bool DX11Compositor::CheckCreateDepthSwapChain()
 	return true;
 }
 
+// Distance in metres at which a projection matrix gives the depth value d. The game's matrix maps a point at distance
+// dist along the view axis to depth (m22*z + m23) / (m32*z + m33), with z = -dist for a right-handed view (m32 < 0)
+// and +dist for a left-handed one. Infinity when that depth is only reached at infinity, NaN when never.
+static float DepthToDistance(const vr::HmdMatrix44_t& p, float d)
+{
+	float s = p.m[3][2] < 0 ? -1.0f : 1.0f;
+	float num = d * p.m[3][3] - p.m[2][3];
+	float den = s * (p.m[2][2] - d * p.m[3][2]);
+	if (std::fabs(den) < 1e-12f)
+		return std::fabs(num) < 1e-12f ? NAN : INFINITY;
+	float dist = num / den;
+	if (dist > 0)
+		return dist;
+
+	// Not reached at any distance. If it lies past the depth at infinity (going from near to far), it means infinitely
+	// far: eg. a matrix whose depth only approaches 0.95 at infinity, with the sky cleared to 1
+	auto at = [&](float m) { return (p.m[2][2] * s * m + p.m[2][3]) / (p.m[3][2] * s * m + p.m[3][3]); };
+	float dNear = at(1e-3f), dFar = at(1e7f);
+	if (dFar > dNear ? d >= dFar : d <= dFar)
+		return INFINITY;
+	return NAN;
+}
+
+// The depth range the game last described with its own projection (Submit_TextureWithDepth), kept for the frames it
+// submits without depth, where we capture its depth buffer instead: it is drawn with the same projection
+static bool matrixKnown[2] = { false, false };
+static float matrixNearZ[2], matrixFarZ[2];
+
 bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XruEye eye,
     vr::EVRSubmitFlags submitFlags, const XrSwapchainSubImage& colourSubImage, XrCompositionLayerDepthInfoKHR& out)
 {
@@ -534,7 +562,34 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 			maxDepth = di.vRange.v[1];
 		}
 		OOVR_LOG_ONCEF("Depth: game submits its own depth (near %f far %f range %f-%f)", providedNear, providedFar, minDepth, maxDepth);
+
+		// The same matrix read without assuming its layout: the distances at the range's two ends are exactly what
+		// XrCompositionLayerDepthInfoKHR::nearZ/farZ mean (nearZ > farZ is reversed-Z, infinity is an infinite plane)
+		float zMin = DepthToDistance(di.mProjection, minDepth), zMax = DepthToDistance(di.mProjection, maxDepth);
+		bool valid = !std::isnan(zMin) && !std::isnan(zMax) && zMin != zMax;
+		bool changed = !matrixKnown[eye] || (valid && (matrixNearZ[eye] != zMin || matrixFarZ[eye] != zMax));
+		static int matrixLogs = 0;
+		if (changed && matrixLogs < 12) {
+			matrixLogs++;
+			const vr::HmdMatrix44_t& p = di.mProjection;
+			OOVR_LOGF("Depth: eye %d game projection [%g %g %g %g] [%g %g %g %g] [%g %g %g %g] [%g %g %g %g], range %g-%g", (int)eye,
+			    p.m[0][0], p.m[0][1], p.m[0][2], p.m[0][3], p.m[1][0], p.m[1][1], p.m[1][2], p.m[1][3],
+			    p.m[2][0], p.m[2][1], p.m[2][2], p.m[2][3], p.m[3][0], p.m[3][1], p.m[3][2], p.m[3][3], minDepth, maxDepth);
+			OOVR_LOGF("Depth: eye %d game projection means depth %g is %f m and depth %g is %f m (%s)", (int)eye, minDepth, zMin, maxDepth, zMax,
+			    !valid ? "can't use it" : zMin > zMax ? "reversed-Z" : "standard");
+		}
+		if (valid) {
+			matrixKnown[eye] = true;
+			matrixNearZ[eye] = zMin;
+			matrixFarZ[eye] = zMax;
+		}
 	}
+
+	// How often the game hands over its depth, logged now and then
+	static uint64_t submitsWithDepth = 0, submitsWithout = 0;
+	(provided ? submitsWithDepth : submitsWithout)++;
+	if ((submitsWithDepth + submitsWithout) % 3000 == 1)
+		OOVR_LOGF("Depth: %llu submits with the game's depth, %llu without", (unsigned long long)submitsWithDepth, (unsigned long long)submitsWithout);
 
 	if (!provided && !cfg.DepthCapture())
 		return false;
@@ -643,6 +698,20 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 	out.maxDepth = maxDepth;
 	out.nearZ = reversed ? hi : lo;
 	out.farZ = reversed ? lo : hi;
+
+	// The game's own projection describes its depth exactly, so it wins unless the ini sets anything
+	bool iniOverride = cfg.DepthNear() > 0 || cfg.DepthFar() > 0 || cfg.DepthReversed() >= 0;
+	if (matrixKnown[eye]) {
+		if (iniOverride) {
+			OOVR_LOG_ONCEF("Depth: using the opencomposite.ini planes instead of the game's projection (nearZ %f farZ %f). "
+			               "Remove depthNear/depthFar/depthReversed to use the game's",
+			    matrixNearZ[eye], matrixFarZ[eye]);
+		} else {
+			out.nearZ = matrixNearZ[eye];
+			out.farZ = matrixFarZ[eye];
+			OOVR_LOG_ONCEF("Depth: using the game's projection, nearZ %f farZ %f", out.nearZ, out.farZ);
+		}
+	}
 
 	lastDepthInfo = out;
 	OOVR_LOG_ONCEF("Depth: submitting depth, nearZ %f farZ %f (reversed %d)", out.nearZ, out.farZ, (int)reversed);
