@@ -49,3 +49,6 @@
 
 # clangd cache
 .cache/
+
+# Local build logs
+/build*.log

@@ -154,6 +154,13 @@ int Config::ini_handler(void* user, const char* pSection,
 		CFGOPT(bool, controllersAtStartup);
 		CFGOPT(bool, backgroundAsScene);
 		CFGOPT(bool, hmdAsIndex);
+		CFGOPT(bool, depthSubmit);
+		CFGOPT(bool, depthCapture);
+		CFGOPT(float, depthMinDraws);
+		CFGOPT(float, depthNear);
+		CFGOPT(float, depthFar);
+		CFGOPT(float, depthReversed);
+		CFGOPT(bool, depthLog);
 	}
 
 #undef CFGOPT

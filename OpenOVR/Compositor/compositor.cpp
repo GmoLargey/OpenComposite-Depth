@@ -2,6 +2,14 @@
 
 #include "../Misc/Config.h"
 #include "compositor.h"
+#include "depth_common.h"
+
+namespace oc_depth {
+bool extensionEnabled = false;
+float gameNear[2] = { 0, 0 };
+float gameFar[2] = { 0, 0 };
+bool submitIsFirstEye = false;
+} // namespace oc_depth
 
 Compositor::~Compositor()
 {

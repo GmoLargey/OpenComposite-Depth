@@ -105,7 +105,10 @@ private:
 	bool usingApplicationGraphicsAPI = false;
 
 	// The views for the two main eye layers
-	XrCompositionLayerProjectionView projectionViews[XruEyeCount];
+	XrCompositionLayerProjectionView projectionViews[XruEyeCount] = {};
+
+	// Depth for each eye, chained onto projectionViews[eye].next when the compositor produced some
+	XrCompositionLayerDepthInfoKHR depthInfos[XruEyeCount] = {};
 
 	// Have we started rendering a frame yet? If not, calling xrEndFrame would result in an error
 	bool renderingFrame = false;

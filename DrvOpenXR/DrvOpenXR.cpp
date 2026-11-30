@@ -4,6 +4,7 @@
 
 #include "DrvOpenXR.h"
 
+#include "../OpenOVR/Compositor/depth_common.h"
 #include "../OpenOVR/Misc/Config.h"
 #include "../OpenOVR/Misc/android_api.h"
 #include "../OpenOVR/Misc/xr_ext.h"
@@ -228,6 +229,14 @@ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
 
 	if (availableExtensions.contains(XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME))
 		extensions.push_back(XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME);
+
+	// Depth submission, used by depth-aware runtimes/layers (reprojection, depth-based passthrough)
+	oc_depth::extensionEnabled = false;
+	if (oovr_global_configuration.DepthSubmit() && availableExtensions.count(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) {
+		extensions.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
+		oc_depth::extensionEnabled = true;
+		OOVR_LOG("Enabled XR_KHR_composition_layer_depth");
+	}
 
 	const char* const layers[] = {
 #ifdef XR_VALIDATION_LAYER_PATH

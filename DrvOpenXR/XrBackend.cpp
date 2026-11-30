@@ -3,6 +3,7 @@
 //
 
 #include "XrBackend.h"
+#include "../OpenOVR/Compositor/depth_common.h"
 #include "XrGenericTracker.h"
 #include "generated/interfaces/vrtypes.h"
 
@@ -493,8 +494,15 @@ void XrBackend::StoreEyeTexture(
 	Compositor& comp = *compPtr;
 
 	// If the session is inactive, we may be unable to write to the surface
-	if (sessionActive && renderingFrame)
+	if (sessionActive && renderingFrame) {
 		comp.Invoke(texture, bounds, layer.subImage, (XruEye)eye, submitFlags);
+
+		// Depth (XR_KHR_composition_layer_depth), if we have it for this eye
+		layer.next = nullptr;
+		oc_depth::submitIsFirstEye = isFirstEye;
+		if (comp.InvokeDepth(texture, bounds, (XruEye)eye, submitFlags, layer.subImage, depthInfos[eye]))
+			layer.next = &depthInfos[eye];
+	}
 
 	submittedEyeTextures = true;
 	lastEyeTextureTime = std::chrono::steady_clock::now();

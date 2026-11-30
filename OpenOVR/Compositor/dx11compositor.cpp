@@ -3,6 +3,11 @@
 #if defined(SUPPORT_DX) && defined(SUPPORT_DX11)
 
 #include "dx11compositor.h"
+#include "depth_common.h"
+#include "dx11depthcapture.h"
+
+#include <algorithm>
+#include <cmath>
 
 #include "../Misc/Config.h"
 #include "../Misc/xr_ext.h"
@@ -142,6 +147,8 @@ DX11Compositor::~DX11Compositor()
 		tex->Release();
 
 	resolvedMSAATextures.clear();
+
+	DestroyDepthSwapChain();
 
 	context->Release();
 	device->Release();
@@ -407,6 +414,239 @@ void DX11Compositor::CopyToSwapchain(const vr::Texture_t* texture, const vr::VRT
 	// Release the swapchain - OpenXR will use the last-released image in a swapchain
 	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
 	OOVR_FAILED_XR_ABORT(xrReleaseSwapchainImage(chain, &releaseInfo));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Depth
+
+void DX11Compositor::DestroyDepthSwapChain()
+{
+	for (auto* dsv : depthDSVs)
+		if (dsv)
+			dsv->Release();
+	depthDSVs.clear();
+	depthImages.clear();
+	lastDepthImage = -1;
+	if (depthChain) {
+		xrDestroySwapchain(depthChain);
+		depthChain = XR_NULL_HANDLE;
+	}
+}
+
+bool DX11Compositor::CheckCreateDepthSwapChain()
+{
+	if (depthChain && depthChainWidth == createInfo.width && depthChainHeight == createInfo.height)
+		return true;
+
+	DestroyDepthSwapChain();
+
+	// Pick a depth format the runtime supports
+	uint32_t count = 0;
+	if (XR_FAILED(xrEnumerateSwapchainFormats(xr_session.get(), 0, &count, nullptr))) {
+		depthFailed = true;
+		return false;
+	}
+	std::vector<int64_t> formats(count);
+	xrEnumerateSwapchainFormats(xr_session.get(), count, &count, formats.data());
+
+	const DXGI_FORMAT preferred[] = { DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D16_UNORM };
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	for (DXGI_FORMAT f : preferred) {
+		if (std::find(formats.begin(), formats.end(), (int64_t)f) != formats.end()) {
+			format = f;
+			break;
+		}
+	}
+	if (format == DXGI_FORMAT_UNKNOWN) {
+		OOVR_LOG("Depth: the runtime offers no depth swapchain format, depth submission disabled");
+		depthFailed = true;
+		return false;
+	}
+
+	XrSwapchainCreateInfo desc{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+	desc.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	desc.format = format;
+	desc.sampleCount = 1;
+	desc.width = createInfo.width;
+	desc.height = createInfo.height;
+	desc.faceCount = 1;
+	desc.arraySize = 1;
+	desc.mipCount = 1;
+
+	XrResult res = xrCreateSwapchain(xr_session.get(), &desc, &depthChain);
+	if (XR_FAILED(res)) {
+		OOVR_LOGF("Depth: couldn't create the depth swapchain (format %d, %ux%u): %d - depth submission disabled", (int)format, desc.width,
+		    desc.height, (int)res);
+		depthChain = XR_NULL_HANDLE;
+		depthFailed = true;
+		return false;
+	}
+
+	uint32_t imageCount = 0;
+	xrEnumerateSwapchainImages(depthChain, 0, &imageCount, nullptr);
+	depthImages = std::vector<XrSwapchainImageD3D11KHR>(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR });
+	xrEnumerateSwapchainImages(depthChain, imageCount, &imageCount, (XrSwapchainImageBaseHeader*)depthImages.data());
+
+	depthDSVs.resize(imageCount, nullptr);
+	for (uint32_t i = 0; i < imageCount; i++) {
+		D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+		dd.Format = format;
+		dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+		if (FAILED(device->CreateDepthStencilView(depthImages[i].texture, &dd, &depthDSVs[i]))) {
+			OOVR_LOG("Depth: couldn't create a DSV for the depth swapchain - depth submission disabled");
+			DestroyDepthSwapChain();
+			depthFailed = true;
+			return false;
+		}
+	}
+
+	depthChainWidth = desc.width;
+	depthChainHeight = desc.height;
+	depthChainFormat = format;
+	OOVR_LOGF("Depth: created %ux%u depth swapchain, format %d, %u images", desc.width, desc.height, (int)format, imageCount);
+	return true;
+}
+
+bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XruEye eye,
+    vr::EVRSubmitFlags submitFlags, const XrSwapchainSubImage& colourSubImage, XrCompositionLayerDepthInfoKHR& out)
+{
+	if (!oc_depth::extensionEnabled || depthFailed || !chain || (int)eye < 0 || (int)eye > 1)
+		return false;
+
+	const Config& cfg = oovr_global_configuration;
+
+	// Depth texture the game passed to Submit, if any
+	ID3D11Texture2D* provided = nullptr;
+	float providedNear = 0, providedFar = 0, minDepth = 0, maxDepth = 1;
+	if (submitFlags & vr::Submit_TextureWithDepth) {
+		const vr::VRTextureDepthInfo_t& di = (submitFlags & vr::Submit_TextureWithPose)
+		    ? ((const vr::VRTextureWithPoseAndDepth_t*)texture)->depth
+		    : ((const vr::VRTextureWithDepth_t*)texture)->depth;
+		provided = (ID3D11Texture2D*)di.handle;
+
+		// D3D projection: m[2][2] = -f/(f-n), m[2][3] = -fn/(f-n), so n = m23/m22 and f = m23/(m22+1)
+		float a = di.mProjection.m[2][2], b = di.mProjection.m[2][3];
+		if (std::fabs(a) > 1e-9f)
+			providedNear = b / a;
+		providedFar = std::fabs(a + 1) > 1e-9f ? b / (a + 1) : INFINITY;
+		if (di.vRange.v[1] > di.vRange.v[0]) {
+			minDepth = di.vRange.v[0];
+			maxDepth = di.vRange.v[1];
+		}
+		OOVR_LOG_ONCEF("Depth: game submits its own depth (near %f far %f range %f-%f)", providedNear, providedFar, minDepth, maxDepth);
+	}
+
+	if (!provided && !cfg.DepthCapture())
+		return false;
+
+	DX11DepthCapture* cap = DX11DepthCapture::Get(device, !provided);
+	DepthSource src;
+	if (!cap->OnSubmit((int)eye, (ID3D11Texture2D*)texture->handle, provided, src)) {
+		// No depth for this eye this frame: repeat the last one for a little while rather than dropping depth,
+		// which would make depth-based layers flicker
+		if (lastDepthImage < 0 || ++framesWithoutDepth > 30 || !depthChain || depthChainWidth != createInfo.width || depthChainHeight != createInfo.height)
+			return false;
+
+		XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+		uint32_t index = 0;
+		if (XR_FAILED(xrAcquireSwapchainImage(depthChain, &acquireInfo, &index)))
+			return false;
+		XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+		waitInfo.timeout = 500000000;
+		if (xrWaitSwapchainImage(depthChain, &waitInfo) != XR_SUCCESS)
+			return false;
+		if ((int)index != lastDepthImage) {
+			DX11DepthCapture::internalCalls++;
+			context->CopyResource(depthImages[index].texture, depthImages[lastDepthImage].texture);
+			DX11DepthCapture::internalCalls--;
+		}
+		XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+		xrReleaseSwapchainImage(depthChain, &releaseInfo);
+		lastDepthImage = (int)index;
+
+		out = lastDepthInfo;
+		out.subImage.imageRect = colourSubImage.imageRect;
+		return true;
+	}
+	framesWithoutDepth = 0;
+
+	if (!CheckCreateDepthSwapChain())
+		return false;
+
+	XrSwapchainImageAcquireInfo acquireInfo{ XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+	uint32_t index = 0;
+	if (XR_FAILED(xrAcquireSwapchainImage(depthChain, &acquireInfo, &index)))
+		return false;
+	XrSwapchainImageWaitInfo waitInfo{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+	waitInfo.timeout = 500000000;
+	XrResult res = xrWaitSwapchainImage(depthChain, &waitInfo);
+	if (res != XR_SUCCESS) {
+		OOVR_LOGF("Depth: xrWaitSwapchainImage returned %d", (int)res);
+		return false;
+	}
+
+	// Same layout as the colour swapchain: that holds the whole game texture unless the shader-invert path
+	// cropped and flipped it to the bounds.
+	if (bounds && bounds->vMin == 0.0f && bounds->vMax == 1.0f && bounds->uMin == 0.0f && bounds->uMax == 1.0f)
+		bounds = nullptr;
+	float rect[4] = { 0, 0, 1, 1 };
+	bool flip = false;
+	if (bounds && cfg.InvertUsingShaders()) {
+		rect[0] = bounds->uMin;
+		rect[2] = bounds->uMax;
+		rect[1] = std::min(bounds->vMin, bounds->vMax);
+		rect[3] = std::max(bounds->vMin, bounds->vMax);
+		flip = bounds->vMin > bounds->vMax;
+	}
+
+	cap->Draw(src, depthDSVs[index], depthChainWidth, depthChainHeight, rect, flip);
+	lastDepthImage = (int)index;
+
+	XrSwapchainImageReleaseInfo releaseInfo{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+	xrReleaseSwapchainImage(depthChain, &releaseInfo);
+
+	// Near/far planes: ini override, then what the game told us, then a guess
+	float n, f;
+	if (provided && providedNear > 0) {
+		n = std::min(providedNear, providedFar);
+		f = std::max(providedNear, providedFar);
+	} else {
+		n = oc_depth::gameNear[eye];
+		f = oc_depth::gameFar[eye];
+	}
+	if (cfg.DepthNear() > 0)
+		n = cfg.DepthNear();
+	if (cfg.DepthFar() > 0)
+		f = cfg.DepthFar();
+	if (!(n > 0) || !(f > 0) || n == f) {
+		OOVR_LOG_ONCE("Depth: game never gave its near/far planes - guessing 0.05 m / 5000 m. Set depthNear/depthFar in opencomposite.ini");
+		n = 0.05f;
+		f = 5000.0f;
+	}
+	float lo = std::min(n, f), hi = std::max(n, f);
+
+	// Reversed-Z (near plane at depth 1): ini override, else the game's projection, else the value it clears depth to
+	bool reversed;
+	if (cfg.DepthReversed() >= 0)
+		reversed = cfg.DepthReversed() == 1;
+	else if (provided && providedNear > 0)
+		reversed = providedNear > providedFar;
+	else
+		reversed = (src.clearKnown && src.clearValue < 0.5f) || oc_depth::gameNear[eye] > oc_depth::gameFar[eye];
+
+	out = { XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR };
+	out.next = nullptr;
+	out.subImage.swapchain = depthChain;
+	out.subImage.imageRect = colourSubImage.imageRect;
+	out.subImage.imageArrayIndex = 0;
+	out.minDepth = minDepth;
+	out.maxDepth = maxDepth;
+	out.nearZ = reversed ? hi : lo;
+	out.farZ = reversed ? lo : hi;
+
+	lastDepthInfo = out;
+	OOVR_LOG_ONCEF("Depth: submitting depth, nearZ %f farZ %f (reversed %d)", out.nearZ, out.farZ, (int)reversed);
+	return true;
 }
 
 void DX11Compositor::InvokeCubemap(const vr::Texture_t* textures)
