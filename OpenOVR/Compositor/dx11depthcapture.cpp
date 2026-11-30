@@ -389,8 +389,8 @@ DX11DepthCapture::Entry* DX11DepthCapture::Track(ID3D11Resource* res)
 	e.lastSeenFrame = frame;
 	e.passStart = ++seq;
 
-	OOVR_LOGF("Depth capture: new depth buffer %p %ux%u format %d samples %u array %u",
-	    (void*)res, e.desc.Width, e.desc.Height, (int)e.desc.Format, e.desc.SampleDesc.Count, e.desc.ArraySize);
+	OOVR_LOGF("Depth capture: new depth buffer %p %ux%u format %d samples %u quality %u array %u",
+	    (void*)res, e.desc.Width, e.desc.Height, (int)e.desc.Format, e.desc.SampleDesc.Count, e.desc.SampleDesc.Quality, e.desc.ArraySize);
 
 	return &(entries[res] = e);
 }
@@ -531,11 +531,11 @@ void DX11DepthCapture::HookClearDepth(ID3D11DepthStencilView* dsv, UINT flags, f
 		boundColoursDirty = true;
 }
 
-int DX11DepthCapture::AllocSnapshot(UINT w, UINT h, UINT samples, DXGI_FORMAT typeless, DXGI_FORMAT srvFormat)
+int DX11DepthCapture::AllocSnapshot(UINT w, UINT h, UINT samples, UINT quality, DXGI_FORMAT typeless, DXGI_FORMAT srvFormat)
 {
 	for (size_t i = 0; i < pool.size(); i++) {
 		Snapshot& s = pool[i];
-		if (!s.inUse && s.width == w && s.height == h && s.samples == samples && s.typeless == typeless) {
+		if (!s.inUse && s.width == w && s.height == h && s.samples == samples && s.quality == quality && s.typeless == typeless) {
 			s.inUse = true;
 			return (int)i;
 		}
@@ -551,6 +551,7 @@ int DX11DepthCapture::AllocSnapshot(UINT w, UINT h, UINT samples, DXGI_FORMAT ty
 	s.width = w;
 	s.height = h;
 	s.samples = samples;
+	s.quality = quality;
 	s.typeless = typeless;
 
 	D3D11_TEXTURE2D_DESC td{};
@@ -560,10 +561,11 @@ int DX11DepthCapture::AllocSnapshot(UINT w, UINT h, UINT samples, DXGI_FORMAT ty
 	td.ArraySize = 1;
 	td.Format = typeless;
 	td.SampleDesc.Count = samples;
+	td.SampleDesc.Quality = quality;
 	td.Usage = D3D11_USAGE_DEFAULT;
 	td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 	if (FAILED(device->CreateTexture2D(&td, nullptr, &s.tex))) {
-		OOVR_LOGF("Depth capture: couldn't create a %ux%u x%u snapshot texture (format %d)", w, h, samples, (int)typeless);
+		OOVR_LOGF("Depth capture: couldn't create a %ux%u x%u (quality %u) snapshot texture (format %d)", w, h, samples, quality, (int)typeless);
 		return -1;
 	}
 
@@ -581,7 +583,7 @@ int DX11DepthCapture::AllocSnapshot(UINT w, UINT h, UINT samples, DXGI_FORMAT ty
 		return -1;
 	}
 
-	OOVR_LOGF("Depth capture: new snapshot texture %ux%u x%u format %d (pool %d)", w, h, samples, (int)typeless, (int)pool.size() + 1);
+	OOVR_LOGF("Depth capture: new snapshot texture %ux%u x%u quality %u format %d (pool %d)", w, h, samples, quality, (int)typeless, (int)pool.size() + 1);
 
 	s.inUse = true;
 	pool.push_back(s);
@@ -604,7 +606,7 @@ int DX11DepthCapture::TakeSnapshot(Entry& e)
 		return -1;
 	}
 
-	int idx = AllocSnapshot(e.desc.Width, e.desc.Height, e.desc.SampleDesc.Count, e.typeless, e.srvFormat);
+	int idx = AllocSnapshot(e.desc.Width, e.desc.Height, e.desc.SampleDesc.Count, e.desc.SampleDesc.Quality, e.typeless, e.srvFormat);
 	if (idx < 0)
 		return -1;
 
@@ -710,7 +712,7 @@ bool DX11DepthCapture::OnSubmit(int eye, ID3D11Texture2D* colour, ID3D11Texture2
 		// The game gave us its depth texture
 		Entry* e = Track(provided);
 		if (e && e->tex && e->desc.ArraySize == 1) {
-			int idx = AllocSnapshot(e->desc.Width, e->desc.Height, e->desc.SampleDesc.Count, e->typeless, e->srvFormat);
+			int idx = AllocSnapshot(e->desc.Width, e->desc.Height, e->desc.SampleDesc.Count, e->desc.SampleDesc.Quality, e->typeless, e->srvFormat);
 			if (idx >= 0) {
 				Snapshot& s = pool[idx];
 				internalCalls++;

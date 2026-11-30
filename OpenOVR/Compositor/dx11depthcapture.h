@@ -84,6 +84,7 @@ private:
 		ID3D11Texture2D* tex = nullptr;
 		ID3D11ShaderResourceView* srv = nullptr;
 		UINT width = 0, height = 0, samples = 1;
+		UINT quality = 0; // MSAA quality level: CopyResource does nothing unless it matches the source's
 		DXGI_FORMAT typeless = DXGI_FORMAT_UNKNOWN;
 		bool inUse = false;
 
@@ -100,7 +101,7 @@ private:
 	Entry* Track(ID3D11Resource* res);
 	bool Matches(const Entry& e) const;
 	int TakeSnapshot(Entry& e);
-	int AllocSnapshot(UINT w, UINT h, UINT samples, DXGI_FORMAT typeless, DXGI_FORMAT srvFormat);
+	int AllocSnapshot(UINT w, UINT h, UINT samples, UINT quality, DXGI_FORMAT typeless, DXGI_FORMAT srvFormat);
 	void ResetFrame();
 	bool CreateDrawResources();
 	bool VerboseFrame() const { return verbose; }
