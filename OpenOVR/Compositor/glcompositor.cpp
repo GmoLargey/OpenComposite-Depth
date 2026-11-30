@@ -219,9 +219,17 @@ void GLBaseCompositor::CheckCreateSwapChain(int width, int height, vr::EColorSpa
 		for (int64_t f : formats) {
 			OOVR_LOGF("Valid format: %" PRIi64, f);
 		}
-		desc.format = NormaliseFormat(c_space, GL_RGBA8);
-		if (!std::count(formats.begin(), formats.end(), desc.format))
-			desc.format = GL_RGBA8;
+		// SteamVR's OpenXR runtime has no GL_RGBA8, only sRGB and float formats, so take the first
+		// listed one we can copy into. GL_SRGB8_ALPHA8 keeps the game's gamma-encoded bytes as they are.
+		const int64_t fallbacks[] = { NormaliseFormat(c_space, GL_RGBA8), GL_RGBA8, 35907 /* GL_SRGB8_ALPHA8 */, 34842 /* GL_RGBA16F */ };
+		desc.format = formats.empty() ? GL_RGBA8 : formats[0];
+		for (int64_t f : fallbacks) {
+			if (std::count(formats.begin(), formats.end(), f)) {
+				desc.format = f;
+				break;
+			}
+		}
+		OOVR_LOGF("Using fallback format %" PRIi64, desc.format);
 		createInfoFormat = format;
 	}
 
