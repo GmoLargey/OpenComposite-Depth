@@ -533,7 +533,7 @@ static float DepthToDistance(const vr::HmdMatrix44_t& p, float d)
 // The depth range the game last described with its own projection (Submit_TextureWithDepth), kept for the frames it
 // submits without depth, where we capture its depth buffer instead: it is drawn with the same projection
 static bool matrixKnown[2] = { false, false };
-static float matrixNearZ[2], matrixFarZ[2];
+static float matrixNearZ[2], matrixFarZ[2], matrixMinDepth[2], matrixMaxDepth[2];
 
 bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, XruEye eye,
     vr::EVRSubmitFlags submitFlags, const XrSwapchainSubImage& colourSubImage, XrCompositionLayerDepthInfoKHR& out)
@@ -566,6 +566,19 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 		// The same matrix read without assuming its layout: the distances at the range's two ends are exactly what
 		// XrCompositionLayerDepthInfoKHR::nearZ/farZ mean (nearZ > farZ is reversed-Z, infinity is an infinite plane)
 		float zMin = DepthToDistance(di.mProjection, minDepth), zMax = DepthToDistance(di.mProjection, maxDepth);
+		// An end that is only reached past infinity (Half-Life: Alyx's depth tops out at 0.95, with the sky cleared to 1)
+		// is described exactly by moving that end of the range to the depth at infinity, with an infinite plane there.
+		// Leaving it at 1 would make consumers that interpolate 1/z across the range read most distances wrong.
+		float mMin = minDepth, mMax = maxDepth;
+		if (std::fabs(di.mProjection.m[3][2]) > 1e-9f) {
+			float dInf = di.mProjection.m[2][2] / di.mProjection.m[3][2];
+			if (dInf > minDepth && dInf < maxDepth) {
+				if (std::isinf(zMax))
+					mMax = dInf;
+				else if (std::isinf(zMin))
+					mMin = dInf;
+			}
+		}
 		bool valid = !std::isnan(zMin) && !std::isnan(zMax) && zMin != zMax;
 		bool changed = !matrixKnown[eye] || (valid && (matrixNearZ[eye] != zMin || matrixFarZ[eye] != zMax));
 		static int matrixLogs = 0;
@@ -575,13 +588,15 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 			OOVR_LOGF("Depth: eye %d game projection [%g %g %g %g] [%g %g %g %g] [%g %g %g %g] [%g %g %g %g], range %g-%g", (int)eye,
 			    p.m[0][0], p.m[0][1], p.m[0][2], p.m[0][3], p.m[1][0], p.m[1][1], p.m[1][2], p.m[1][3],
 			    p.m[2][0], p.m[2][1], p.m[2][2], p.m[2][3], p.m[3][0], p.m[3][1], p.m[3][2], p.m[3][3], minDepth, maxDepth);
-			OOVR_LOGF("Depth: eye %d game projection means depth %g is %f m and depth %g is %f m (%s)", (int)eye, minDepth, zMin, maxDepth, zMax,
+			OOVR_LOGF("Depth: eye %d game projection means depth %g is %f m and depth %g is %f m (%s)", (int)eye, mMin, zMin, mMax, zMax,
 			    !valid ? "can't use it" : zMin > zMax ? "reversed-Z" : "standard");
 		}
 		if (valid) {
 			matrixKnown[eye] = true;
 			matrixNearZ[eye] = zMin;
 			matrixFarZ[eye] = zMax;
+			matrixMinDepth[eye] = mMin;
+			matrixMaxDepth[eye] = mMax;
 		}
 	}
 
@@ -709,7 +724,9 @@ bool DX11Compositor::InvokeDepth(const vr::Texture_t* texture, const vr::VRTextu
 		} else {
 			out.nearZ = matrixNearZ[eye];
 			out.farZ = matrixFarZ[eye];
-			OOVR_LOG_ONCEF("Depth: using the game's projection, nearZ %f farZ %f", out.nearZ, out.farZ);
+			out.minDepth = matrixMinDepth[eye];
+			out.maxDepth = matrixMaxDepth[eye];
+			OOVR_LOG_ONCEF("Depth: using the game's projection, depth %f-%f is nearZ %f farZ %f", out.minDepth, out.maxDepth, out.nearZ, out.farZ);
 		}
 	}
 
