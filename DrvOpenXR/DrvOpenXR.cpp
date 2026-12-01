@@ -322,6 +322,27 @@ IBackend* DrvOpenXR::CreateOpenXRBackend(const char* startupInfo)
 	return currentBackend;
 }
 
+bool DrvOpenXR::GetSubmitView(int eye, uint64_t* space, int64_t* time, float pose[7], float fov[4])
+{
+	if (!currentBackend)
+		return false;
+	XrSpace s;
+	XrTime t;
+	XrPosef p;
+	XrFovf f;
+	if (!currentBackend->GetSubmitView(eye, &s, &t, &p, &f))
+		return false;
+	*space = (uint64_t)s;
+	*time = t;
+	const float values[7] = { p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w, p.position.x, p.position.y, p.position.z };
+	std::copy(values, values + 7, pose);
+	fov[0] = f.angleLeft;
+	fov[1] = f.angleRight;
+	fov[2] = f.angleUp;
+	fov[3] = f.angleDown;
+	return true;
+}
+
 void DrvOpenXR::SetupSession()
 {
 	// SetupSession is used to restart the session, and as such, we want to prevent other threads from attempting to use the session

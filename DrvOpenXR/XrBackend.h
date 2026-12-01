@@ -57,6 +57,12 @@ public:
 	 */
 	static void MaybeRestartForInputs();
 
+	/**
+	 * The pose and FOV an eye will be submitted with this frame, and their space and display time. False until
+	 * the eye's texture is stored (from just before its image is released until the frame ends).
+	 */
+	bool GetSubmitView(int eye, XrSpace* space, XrTime* time, XrPosef* pose, XrFovf* fov) const;
+
 #ifdef SUPPORT_VK
 	static void VkGetPhysicalDevice(VkInstance instance, VkPhysicalDevice* out);
 #endif
@@ -109,6 +115,11 @@ private:
 
 	// Depth for each eye, chained onto projectionViews[eye].next when the compositor produced some
 	XrCompositionLayerDepthInfoKHR depthInfos[XruEyeCount] = {};
+
+	// Set for an eye once its pose and FOV are final for this frame (see GetSubmitView)
+	bool submitViewReady[XruEyeCount] = {};
+	XrSpace submitViewSpace = XR_NULL_HANDLE;
+	XrTime submitViewTime = 0;
 
 	// Have we started rendering a frame yet? If not, calling xrEndFrame would result in an error
 	bool renderingFrame = false;

@@ -444,6 +444,8 @@ void XrBackend::WaitForTrackingData()
 	}
 
 	xr_gbl->ClearCachedViews();
+	for (bool& ready : submitViewReady)
+		ready = false;
 
 	XrSpace projectionSpace = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
 	const XruCachedViews& cachedViews = xr_gbl->GetCachedViews(projectionSpace);
@@ -477,6 +479,74 @@ void XrBackend::WaitForTrackingData()
 	}
 }
 
+// A game that submits with Submit_TextureWithPose says which head pose it rendered the eye with. Submit the
+// eye pose that gives (that head pose with the eye's offset from the head), not the one located at
+// WaitGetPoses, so the runtime reprojects the image from where it was really rendered.
+static void UseGameRenderPose(vr::EVREye eye, const vr::HmdMatrix34_t& headToAbsolute, XrCompositionLayerProjectionView& view)
+{
+	glm::mat4 head = S2G_m34(headToAbsolute);
+
+	// Ignore a pose that isn't one: games may set the flag and leave it empty, or scale their world
+	glm::mat3 r(head);
+	float det = glm::determinant(r);
+	bool valid = fabsf(det - 1.0f) < 0.01f;
+	for (int c = 0; c < 3 && valid; c++)
+		valid = fabsf(glm::length(r[c]) - 1.0f) < 0.01f;
+	if (!valid) {
+		OOVR_LOG_ONCE("Game submits with Submit_TextureWithPose but its pose isn't a rotation and position: using our own");
+		return;
+	}
+
+	const XruCachedViews& headViews = xr_gbl->GetCachedViews(xr_gbl->viewSpace);
+	const XrViewStateFlags need = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+	if ((headViews.viewState.viewStateFlags & need) != need || headViews.viewCount != XruEyeCount)
+		return;
+
+	glm::mat4 eyeToAbsolute = head * X2G_om34_pose(headViews.views[eye].pose);
+	XrPosef pose;
+	pose.position = G2X_v3f(glm::vec3(eyeToAbsolute[3]));
+	pose.orientation = G2X_quat(glm::normalize(glm::quat_cast(glm::mat3(eyeToAbsolute))));
+
+	// How far the game's render pose is from the one we'd otherwise submit, every 900 frames
+	static int frames = 0, differ = 0;
+	static float maxMm = 0, maxDeg = 0;
+	glm::vec3 d = X2G_v3f(pose.position) - X2G_v3f(view.pose.position);
+	float mm = glm::length(d) * 1000.0f;
+	float dot = fabsf(glm::dot(X2G_quat(pose.orientation), X2G_quat(view.pose.orientation)));
+	float deg = glm::degrees(2.0f * acosf(std::min(1.0f, dot)));
+	maxMm = std::max(maxMm, mm);
+	maxDeg = std::max(maxDeg, deg);
+	if (eye == vr::Eye_Left) {
+		OOVR_LOG_ONCE("Game submits the pose it rendered with (Submit_TextureWithPose): submitting that pose");
+		differ += (mm > 0.5f || deg > 0.02f);
+		if (++frames == 900) {
+			OOVR_LOGF("Game's render pose differed from the WaitGetPoses one on %d of 900 frames (up to %.1f mm, %.2f deg)",
+			    differ, maxMm, maxDeg);
+			frames = differ = 0;
+			maxMm = maxDeg = 0;
+		}
+	}
+
+	view.pose = pose;
+}
+
+// Submit the FOV the game was given, which it may have kept from an earlier frame
+static void UseGameFov(vr::EVREye eye, XrCompositionLayerProjectionView& view)
+{
+	if (!xr_game_fov_valid[eye])
+		return;
+	static int fovFrames = 0, fovStale = 0;
+	bool stale = memcmp(&view.fov, &xr_game_fov[eye], sizeof(XrFovf)) != 0;
+	view.fov = xr_game_fov[eye];
+	if (eye != vr::Eye_Left)
+		return;
+	fovStale += stale;
+	if (++fovFrames == 900) {
+		OOVR_LOGF("Submitted with the game's kept FOV instead of the current one on %d of 900 frames", fovStale);
+		fovFrames = fovStale = 0;
+	}
+}
+
 void XrBackend::StoreEyeTexture(
     vr::EVREye eye,
     const vr::Texture_t* texture,
@@ -495,19 +565,32 @@ void XrBackend::StoreEyeTexture(
 
 	// If the session is inactive, we may be unable to write to the surface
 	if (sessionActive && renderingFrame) {
-		comp.Invoke(texture, bounds, layer.subImage, (XruEye)eye, submitFlags);
+		// Settle the eye's pose and FOV before the image is released, so OpenXR layers drawing into it at
+		// release (see OC_GetSubmitView) see what will be submitted.
+		if (submitFlags & vr::Submit_TextureWithPose)
+			UseGameRenderPose(eye, ((const vr::VRTextureWithPose_t*)texture)->mDeviceToAbsoluteTracking, layer);
+		UseGameFov(eye, layer);
+		submitViewSpace = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
+		submitViewTime = xr_gbl->nextPredictedFrameTime;
+		submitViewReady[eye] = true;
 
-		// Depth (XR_KHR_composition_layer_depth), if we have it for this eye
+		// Depth (XR_KHR_composition_layer_depth), if we have it for this eye. Before the colour image: OpenXR layers
+		// that draw into the colour image as it's released (Alpha Views XR's boxes) read this frame's depth then,
+		// not the last frame's. Its rect is the colour image's, the same each frame, set again below.
 		layer.next = nullptr;
 		oc_depth::submitIsFirstEye = isFirstEye;
-		if (comp.InvokeDepth(texture, bounds, (XruEye)eye, submitFlags, layer.subImage, depthInfos[eye]))
+		bool depth = comp.InvokeDepth(texture, bounds, (XruEye)eye, submitFlags, layer.subImage, depthInfos[eye]);
+
+		comp.Invoke(texture, bounds, layer.subImage, (XruEye)eye, submitFlags);
+
+		if (depth) {
+			depthInfos[eye].subImage.imageRect = layer.subImage.imageRect;
 			layer.next = &depthInfos[eye];
+		}
 	}
 
 	submittedEyeTextures = true;
 	lastEyeTextureTime = std::chrono::steady_clock::now();
-
-	// TODO store view somewhere and use it for submitting our frame
 
 	// If WaitGetPoses was called before the first texture was submitted, we're in a kinda weird state
 	// The application will expect it can submit it's frames (and we do too) however xrBeginFrame was
@@ -519,6 +602,17 @@ void XrBackend::StoreEyeTexture(
 		deferredRenderingStart = false;
 		WaitForTrackingData();
 	}
+}
+
+bool XrBackend::GetSubmitView(int eye, XrSpace* space, XrTime* time, XrPosef* pose, XrFovf* fov) const
+{
+	if (eye < 0 || eye >= XruEyeCount || !renderingFrame || !submitViewReady[eye])
+		return false;
+	*space = submitViewSpace;
+	*time = submitViewTime;
+	*pose = projectionViews[eye].pose;
+	*fov = projectionViews[eye].fov;
+	return true;
 }
 
 void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
@@ -563,24 +657,14 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
 		mainLayer.viewCount = 2;
 
 		app_layer = (XrCompositionLayerBaseHeader*)&mainLayer;
-		static int fovFrames = 0, fovStale = 0;
-		bool stale = false;
 		for (uint32_t i = 0; i < mainLayer.viewCount; ++i) {
 			XrCompositionLayerProjectionView& layer = projectionViews[i];
 			layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-			// Submit the FOV the game was given, which it may have kept from an earlier frame
-			if (xr_game_fov_valid[i]) {
-				if (memcmp(&layer.fov, &xr_game_fov[i], sizeof(XrFovf)) != 0)
-					stale = true;
+			// The game's FOV, set at StoreEyeTexture for eyes submitted this frame (no change for those)
+			if (xr_game_fov_valid[i])
 				layer.fov = xr_game_fov[i];
-			}
 			if (layer.subImage.swapchain == XR_NULL_HANDLE)
 				app_layer = nullptr;
-		}
-		fovStale += stale;
-		if (++fovFrames == 900) {
-			OOVR_LOGF("Submitted with the game's kept FOV instead of the current one on %d of 900 frames", fovStale);
-			fovFrames = fovStale = 0;
 		}
 		submittedEyeTextures = false;
 	}

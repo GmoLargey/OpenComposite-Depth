@@ -405,6 +405,18 @@ VR_INTERFACE void VR_CALLTYPE VR_ShutdownInternal()
 	running = false;
 }
 
+// For OpenXR API layers in the same process that draw into the eye images as they're released (such as
+// Alpha Views XR): the view an eye will be submitted with this frame, which may be the pose the game
+// rendered with (Submit_TextureWithPose) and the FOV it was given, rather than what xrLocateViews returns.
+// Space is the XrSpace handle and time the XrTime; pose is qx qy qz qw px py pz; fov is left right up
+// down in radians. Returns 0 when the eye's view isn't settled yet (outside that eye's Submit).
+VR_INTERFACE int OC_GetSubmitView_v1(int eye, uint64_t* space, int64_t* time, float* pose7, float* fov4)
+{
+	if (!space || !time || !pose7 || !fov4)
+		return 0;
+	return DrvOpenXR::GetSubmitView(eye, space, time, pose7, fov4) ? 1 : 0;
+}
+
 VR_INTERFACE void* VRClientCoreFactory(const char* pInterfaceName, int* pReturnCode)
 {
 	if (alternativeCoreFactory) {
